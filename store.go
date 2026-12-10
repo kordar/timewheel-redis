@@ -10,10 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/kordar/timewheel"
 	"github.com/redis/go-redis/v9"
 )
+
+var _ timewheel.Querier = (*Store)(nil)
 
 const defaultPrefix = "timewheel:"
 
@@ -75,6 +78,70 @@ func (s *Store) Remove(ctx context.Context, key string) error {
 
 // Load 通过 SCAN 遍历本前缀下的全部任务。
 func (s *Store) Load(ctx context.Context) ([]*timewheel.Task, error) {
+	return s.scanAll(ctx)
+}
+
+// Get 按 task key 读取单条任务。
+func (s *Store) Get(ctx context.Context, key string) (*timewheel.Task, bool, error) {
+	if key == "" {
+		return nil, false, nil
+	}
+	data, err := s.rdb.Get(ctx, s.key(key)).Bytes()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("timewheel-redis: get %q: %w", key, err)
+	}
+	var task timewheel.Task
+	if err := json.Unmarshal(data, &task); err != nil {
+		return nil, false, fmt.Errorf("timewheel-redis: unmarshal task %q: %w", key, err)
+	}
+	return &task, true, nil
+}
+
+// Query 在本前缀下过滤任务（先 SCAN 全量再内存过滤分页）。
+func (s *Store) Query(ctx context.Context, filter timewheel.QueryFilter) (timewheel.QueryResult, error) {
+	all, err := s.scanAll(ctx)
+	if err != nil {
+		return timewheel.QueryResult{}, err
+	}
+	matched := make([]*timewheel.Task, 0, len(all))
+	for _, task := range all {
+		if task == nil {
+			continue
+		}
+		if filter.Prefix != "" && !strings.HasPrefix(task.Key, filter.Prefix) {
+			continue
+		}
+		if filter.KeyContains != "" && !strings.Contains(task.Key, filter.KeyContains) {
+			continue
+		}
+		if !filter.DeadlineFrom.IsZero() && task.Deadline.Before(filter.DeadlineFrom) {
+			continue
+		}
+		if !filter.DeadlineTo.IsZero() && task.Deadline.After(filter.DeadlineTo) {
+			continue
+		}
+		matched = append(matched, task)
+	}
+	total := len(matched)
+	limit := timewheel.NormalizeQueryLimit(filter.Limit, 500)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return timewheel.QueryResult{Tasks: []*timewheel.Task{}, Total: total}, nil
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return timewheel.QueryResult{Tasks: matched[offset:end], Total: total}, nil
+}
+
+func (s *Store) scanAll(ctx context.Context) ([]*timewheel.Task, error) {
 	var tasks []*timewheel.Task
 	var cursor uint64
 	for {
